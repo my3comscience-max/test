@@ -1,0 +1,448 @@
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Interactive Earth — Gesture Control (MediaPipe Hands + Three.js)</title>
+
+  <!-- Tailwind CSS (CDN) -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- Google Font Sarabun -->
+  <link href="https://fonts.googleapis.com/css2?family=Sarabun:wght@300;400;600;700&display=swap" rel="stylesheet">
+
+  <style>
+    html,body{height:100%;margin:0;font-family:'Sarabun',system-ui,-apple-system,Segoe UI,Roboto,'Helvetica Neue',Arial}
+    #app{height:100vh;display:flex;gap:12px;padding:12px;background:linear-gradient(180deg,#020617 0%, #06102a 100%);color:#e6eef8}
+    /* glassmorphism panels */
+    .glass{background:rgba(10,14,22,0.45);backdrop-filter:blur(8px);border:1px solid rgba(255,255,255,0.04);box-shadow:0 6px 20px rgba(2,6,23,0.6);}
+
+    /* canvas styles */
+    #three-container{flex:1;position:relative;border-radius:12px;overflow:hidden}
+    canvas{display:block}
+
+    /* custom cursor */
+    #cursor{position:fixed;pointer-events:none;z-index:60;width:18px;height:18px;border-radius:50%;transform:translate(-50%,-50%);display:flex;align-items:center;justify-content:center}
+    #cursor .inner{width:10px;height:10px;border-radius:50%}
+
+    /* mirrored webcam */
+    #webcam{transform:scaleX(-1);width:100%;height:180px;object-fit:cover;border-radius:8px}
+
+    /* tooltip */
+    #tooltip{position:fixed;z-index:70;padding:8px 10px;border-radius:8px;background:rgba(0,0,0,0.6);backdrop-filter:blur(6px);font-size:13px}
+
+    /* loading overlay */
+    #loading{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;z-index:80}
+
+    /* right panel content spacing */
+    .info-row{display:flex;justify-content:space-between;gap:8px}
+    /* small marker highlight */
+    .marker-label{font-size:12px}
+  </style>
+</head>
+<body>
+<div id="app">
+  <!-- Left panel -->
+  <div class="w-80 p-4 glass rounded-xl flex flex-col gap-4">
+    <h2 class="text-xl font-semibold">คำแนะนำการใช้งาน</h2>
+    <ul class="list-disc pl-5">
+      <li>ชี้นิ้วเพื่อเลือกตำแหน่ง (Point)</li>
+      <li>หยิกนิ้ว (Pinch) เพื่อหมุนโลก</li>
+      <li>เมื่อชี้ไปที่เมือง จะมีข้อมูลเวลาท้องถิ่นและระยะทางจากกรุงเทพฯ</li>
+    </ul>
+    <div class="mt-2 text-sm text-gray-300">กล้อง (สะท้อน):</div>
+    <video id="webcam" autoplay playsinline muted></video>
+    <div class="text-xs text-gray-400 mt-auto">Model: MediaPipe Hands — รอโหลด...</div>
+  </div>
+
+  <!-- 3D canvas center -->
+  <div id="three-container" class="glass rounded-xl" style="width:100%;height:calc(100vh - 48px);">
+    <div id="loading" class="flex items-center justify-center">
+      <div class="text-center text-white">
+        <div class="mb-3 animate-pulse">กำลังโหลดโมเดลและทรัพยากร...</div>
+        <div class="text-sm text-gray-200">โปรดอนุญาตการเข้าถึงกล้องหากมีการร้องขอ</div>
+      </div>
+    </div>
+    <canvas id="three-canvas"></canvas>
+  </div>
+
+  <!-- Right panel info -->
+  <div class="w-80 p-4 glass rounded-xl flex flex-col gap-4">
+    <h2 class="text-xl font-semibold">ข้อมูลเมือง</h2>
+    <div id="city-info" class="flex flex-col gap-2 text-sm text-gray-200">
+      <div class="info-row"><div>ชื่อ:</div><div id="info-name">-</div></div>
+      <div class="info-row"><div>ประเทศ:</div><div id="info-country">-</div></div>
+      <div class="info-row"><div>เวลาในเมือง:</div><div id="info-time">-</div></div>
+      <div class="info-row"><div>ระยะทางจาก กรุงเทพฯ:</div><div id="info-distance">-</div></div>
+      <div class="info-row"><div>พิกัด (lat, lon):</div><div id="info-coords">-</div></div>
+    </div>
+    <div class="text-xs text-gray-400 mt-auto">แอปนี้ทำงานทั้งหมดภายในเบราว์เซอร์ — ข้อมูลเวลาใช้ Intl API</div>
+  </div>
+
+  <!-- cursor and tooltip -->
+  <div id="cursor" style="left:50%;top:50%"><div class="inner" style="background:cyan"></div></div>
+  <div id="tooltip" style="display:none">City · 00:00</div>
+</div>
+
+<!-- Three.js (ESM) inside module script -->
+<script type="module">
+import * as THREE from 'https://unpkg.com/three@0.158.0/build/three.module.js';
+import { OrbitControls } from 'https://unpkg.com/three@0.158.0/examples/jsm/controls/OrbitControls.js';
+
+// MediaPipe scripts (non-module) create global Hands, Camera utils
+const mpHandsScript = document.createElement('script');
+mpHandsScript.src = 'https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js';
+document.head.appendChild(mpHandsScript);
+const mpCameraScript = document.createElement('script');
+mpCameraScript.src = 'https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js';
+document.head.appendChild(mpCameraScript);
+
+// Wait until MediaPipe scripts loaded
+await new Promise(resolve=>{mpCameraScript.onload = mpHandsScript.onload = resolve;});
+
+const canvas = document.getElementById('three-canvas');
+const container = document.getElementById('three-container');
+const cursorEl = document.getElementById('cursor');
+const cursorInner = cursorEl.querySelector('.inner');
+const tooltip = document.getElementById('tooltip');
+const loadingEl = document.getElementById('loading');
+
+let scene, camera, renderer, earth, cloudMesh, atmosphereMesh, controls;
+let raycaster = new THREE.Raycaster();
+let mouse = new THREE.Vector2();
+let markers = [];
+
+initScene();
+animate();
+
+function initScene(){
+  renderer = new THREE.WebGLRenderer({canvas, antialias:true,alpha:true});
+  renderer.setPixelRatio(window.devicePixelRatio);
+  renderer.setSize(container.clientWidth, container.clientHeight);
+
+  scene = new THREE.Scene();
+  camera = new THREE.PerspectiveCamera(45, container.clientWidth/container.clientHeight, 0.1, 2000);
+  camera.position.set(0,0,6);
+
+  // lights
+  const ambient = new THREE.AmbientLight(0x888889,0.6);
+  scene.add(ambient);
+  const dir = new THREE.DirectionalLight(0xffffff,1.0);
+  dir.position.set(5,3,5);
+  scene.add(dir);
+
+  // starfield
+  const starsGeo = new THREE.BufferGeometry();
+  const starCount = 2000;
+  const positions = new Float32Array(starCount*3);
+  for(let i=0;i<starCount;i++){
+    const r = 50 + Math.random()*200;
+    const theta = Math.random()*Math.PI*2;
+    const phi = Math.acos(2*Math.random()-1);
+    positions[i*3] = r*Math.sin(phi)*Math.cos(theta);
+    positions[i*3+1] = r*Math.sin(phi)*Math.sin(theta);
+    positions[i*3+2] = r*Math.cos(phi);
+  }
+  starsGeo.setAttribute('position', new THREE.BufferAttribute(positions,3));
+  const starMat = new THREE.PointsMaterial({size:0.4,transparent:true,opacity:0.9});
+  const starPoints = new THREE.Points(starsGeo, starMat);
+  scene.add(starPoints);
+
+  // earth geometry
+  const geo = new THREE.SphereGeometry(1.5,64,64);
+
+  // load textures with fallback
+  const loader = new THREE.TextureLoader();
+  const txURL = 'https://raw.githubusercontent.com/creativetimofficial/public-assets/main/earth_atmos_2048.jpg';
+  const specURL = 'https://raw.githubusercontent.com/creativetimofficial/public-assets/main/earth_specular_2048.jpg';
+  const normalURL = 'https://raw.githubusercontent.com/creativetimofficial/public-assets/main/earth_normal_2048.jpg';
+
+  Promise.all([loadTextureSafe(loader,txURL), loadTextureSafe(loader,specURL), loadTextureSafe(loader,normalURL)])
+    .then(([mapTex, specTex, normTex])=>{
+      mapTex.wrapS = mapTex.wrapT = THREE.RepeatWrapping;
+      const mat = new THREE.MeshPhongMaterial({map:mapTex, specularMap:specTex, normalMap:normTex, shininess:10});
+      earth = new THREE.Mesh(geo, mat);
+      scene.add(earth);
+
+      // clouds
+      loadTextureSafe(loader,'https://raw.githubusercontent.com/creativetimofficial/public-assets/main/earth_clouds_1024.png')
+        .then(cloudTex=>{
+          const cloudGeo = new THREE.SphereGeometry(1.52,64,64);
+          const cloudMat = new THREE.MeshLambertMaterial({map:cloudTex,transparent:true,opacity:0.8,depthWrite:false});
+          cloudMesh = new THREE.Mesh(cloudGeo,cloudMat);
+          scene.add(cloudMesh);
+        });
+
+      // atmosphere shader (rim)
+      const atmGeo = new THREE.SphereGeometry(1.55,64,64);
+      const atmMat = new THREE.ShaderMaterial({
+        vertexShader: `varying vec3 vNormal; varying vec3 vPos; void main(){vNormal = normalize(normalMatrix*normal); vPos = (modelViewMatrix * vec4(position,1.0)).xyz; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }`,
+        fragmentShader: `varying vec3 vNormal; varying vec3 vPos; void main(){ float intensity = pow(1.0 - dot(normalize(vNormal), vec3(0.0,0.0,1.0)), 3.0); vec3 col = vec3(0.2,0.5,1.0) * intensity; gl_FragColor = vec4(col, intensity*0.7); }`,
+        blending: THREE.AdditiveBlending, transparent:true, depthWrite:false
+      });
+      atmosphereMesh = new THREE.Mesh(atmGeo, atmMat);
+      scene.add(atmosphereMesh);
+
+      // markers (cities)
+      addCityMarkers();
+
+    });
+
+  // controls (for debug + allow mouse rotate when user wants)
+  controls = new OrbitControls(camera, renderer.domElement);
+  controls.enableDamping = true;
+  controls.enableZoom = false;
+  controls.enabled = false; // we'll control via pinch gestures
+
+  window.addEventListener('resize', onResize);
+}
+
+function onResize(){
+  const w = container.clientWidth; const h = container.clientHeight;
+  camera.aspect = w/h; camera.updateProjectionMatrix(); renderer.setSize(w,h);
+}
+
+// loadTextureSafe with fallback generator
+function loadTextureSafe(loader, url){
+  return new Promise(resolve=>{
+    loader.load(url,
+      tex=>resolve(tex),
+      undefined,
+      err=>{
+        console.warn('Texture load failed, generating fallback:',url);
+        const canvas = document.createElement('canvas'); canvas.width=1024; canvas.height=512; const ctx = canvas.getContext('2d');
+        // procedural noise
+        const imgData = ctx.createImageData(canvas.width, canvas.height);
+        for(let i=0;i<imgData.data.length;i+=4){
+          const v = Math.floor(128 + 60*Math.random());
+          imgData.data[i]=imgData.data[i+1]=imgData.data[i+2]=v; imgData.data[i+3]=255;
+        }
+        ctx.putImageData(imgData,0,0);
+        const tex = new THREE.CanvasTexture(canvas);
+        resolve(tex);
+      }
+    );
+  });
+}
+
+// city list with lat/lon and timezone
+const cities = [
+  {name:'Bangkok', country:'Thailand', lat:13.7563, lon:100.5018, tz:'Asia/Bangkok'},
+  {name:'Tokyo', country:'Japan', lat:35.6762, lon:139.6503, tz:'Asia/Tokyo'},
+  {name:'New York', country:'USA', lat:40.7128, lon:-74.0060, tz:'America/New_York'},
+  {name:'London', country:'UK', lat:51.5074, lon:-0.1278, tz:'Europe/London'},
+  {name:'Paris', country:'France', lat:48.8566, lon:2.3522, tz:'Europe/Paris'},
+  {name:'Sydney', country:'Australia', lat:-33.8688, lon:151.2093, tz:'Australia/Sydney'},
+  {name:'Cape Town', country:'South Africa', lat:-33.9249, lon:18.4241, tz:'Africa/Johannesburg'},
+  {name:'Rio de Janeiro', country:'Brazil', lat:-22.9068, lon:-43.1729, tz:'America/Sao_Paulo'},
+  {name:'Moscow', country:'Russia', lat:55.7558, lon:37.6176, tz:'Europe/Moscow'},
+  {name:'Dubai', country:'UAE', lat:25.2048, lon:55.2708, tz:'Asia/Dubai'}
+];
+
+function addCityMarkers(){
+  const markerGroup = new THREE.Group();
+  markerGroup.name='markers';
+
+  cities.forEach((c, idx)=>{
+    const pos = latLonToVector3(c.lat, c.lon, 1.5);
+    // yellow ring
+    const ringGeo = new THREE.RingGeometry(0.05,0.08,32);
+    const ringMat = new THREE.MeshBasicMaterial({color:0xffd54f, transparent:true, opacity:0.9, side:THREE.DoubleSide});
+
+    const ring = new THREE.Mesh(ringGeo, ringMat);
+    ring.position.copy(pos);
+    ring.lookAt(new THREE.Vector3(0,0,0));
+    ring.rotateX(Math.PI/2);
+
+    // small dot
+    const dotGeo = new THREE.SphereGeometry(0.03,8,8);
+    const dotMat = new THREE.MeshBasicMaterial({color:0xffd54f});
+    const dot = new THREE.Mesh(dotGeo, dotMat);
+    dot.position.copy(pos.clone().multiplyScalar(1.01));
+
+    const marker = new THREE.Group();
+    marker.add(ring); marker.add(dot);
+    marker.userData = {city:c, idx};
+    marker.position.copy(pos.clone().multiplyScalar(1.0));
+
+    markerGroup.add(marker);
+    markers.push(marker);
+  });
+  scene.add(markerGroup);
+}
+
+function latLonToVector3(lat, lon, radius){
+  const phi = (90 - lat) * (Math.PI/180);
+  const theta = (lon + 180) * (Math.PI/180);
+  const x = - (radius * Math.sin(phi) * Math.cos(theta));
+  const z = (radius * Math.sin(phi) * Math.sin(theta));
+  const y = (radius * Math.cos(phi));
+  return new THREE.Vector3(x,y,z);
+}
+
+// Haversine formula
+function haversineDistance(lat1,lon1,lat2,lon2){
+  const R = 6371; // km
+  const toRad = v=>v*Math.PI/180;
+  const dLat = toRad(lat2-lat1); const dLon = toRad(lon2-lon1);
+  const a = Math.sin(dLat/2)*Math.sin(dLat/2) + Math.cos(toRad(lat1))*Math.cos(toRad(lat2))*Math.sin(dLon/2)*Math.sin(dLon/2);
+  const c = 2*Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+  return R*c;
+}
+
+// Time formatter
+function localTimeFor(timeZone){
+  try{
+    const dt = new Date();
+    return new Intl.DateTimeFormat('th-TH',{hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false, timeZone}).format(dt);
+  }catch(e){ return '-'; }
+}
+
+// --- MediaPipe Hands and webcam setup ---
+const videoElement = document.getElementById('webcam');
+let mpHands = null;
+let cameraUtils = window.Camera || null; // camera utils will be available on window.Camera when camera_utils loaded
+
+function startMediaPipe(){
+  mpHands = new Hands({locateFile: (file) => {
+    return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+  }});
+  mpHands.setOptions({maxNumHands:1,minDetectionConfidence:0.7,minTrackingConfidence:0.6});
+  mpHands.onResults(onHandsResults);
+
+  // camera setup
+  const camera = new Camera(videoElement, {onFrame: async ()=>{ await mpHands.send({image: videoElement}); }, width: 640, height: 480});
+  camera.start();
+
+  // hide loading when model ready
+  loadingEl.style.display='none';
+}
+
+// Wait a tick to ensure Hands is defined
+await new Promise(r=>setTimeout(r,200));
+startMediaPipe();
+
+// state for cursor smoothing & pinch rotation
+let targetCursor = {x:window.innerWidth/2,y:window.innerHeight/2};
+let smoothCursor = {x:targetCursor.x, y:targetCursor.y};
+let pinch = false; let pinchStart = null; let earthRotStart = new THREE.Euler();
+
+function onHandsResults(results){
+  if(!results.multiHandLandmarks || results.multiHandLandmarks.length===0) return;
+  const landmarks = results.multiHandLandmarks[0];
+  // landmarks indices: 4 thumb tip, 8 index tip
+  const index = landmarks[8];
+  const thumb = landmarks[4];
+
+  // landmarks are normalized [0,1], origin top-left
+  const videoRect = videoElement.getBoundingClientRect();
+  // mirror because video is mirrored
+  const x = videoRect.left + (1 - index.x) * videoRect.width;
+  const y = videoRect.top + index.y * videoRect.height;
+
+  targetCursor.x = x; targetCursor.y = y;
+
+  // pinch detection
+  const dx = (index.x - thumb.x); const dy = (index.y - thumb.y);
+  const dist = Math.sqrt(dx*dx + dy*dy);
+  const threshold = 0.05; // tuned
+  if(dist < threshold){
+    if(!pinch){
+      pinch = true; pinchStart = {x: index.x, y: index.y, rot: earth.rotation.clone()};
+    }
+  } else { pinch=false; pinchStart=null; }
+
+  // if pinching, rotate earth based on delta movement
+  if(pinch && pinchStart){
+    const sensitivity = 6;
+    const dxWorld = (index.x - pinchStart.x) * sensitivity;
+    const dyWorld = (index.y - pinchStart.y) * sensitivity;
+    earth.rotation.y = pinchStart.rot.y - dxWorld;
+    earth.rotation.x = pinchStart.rot.x - dyWorld;
+  }
+}
+
+// raycasting / hover logic tied to smooth cursor
+let lastHovered = null;
+
+function updateHover(){
+  // smooth cursor lerp
+  smoothCursor.x += (targetCursor.x - smoothCursor.x) * 0.25;
+  smoothCursor.y += (targetCursor.y - smoothCursor.y) * 0.25;
+  cursorEl.style.left = smoothCursor.x + 'px'; cursorEl.style.top = smoothCursor.y + 'px';
+
+  // cursor color
+  cursorInner.style.background = pinch ? 'orange':'cyan';
+
+  // convert to normalized device coords for raycast
+  const rect = renderer.domElement.getBoundingClientRect();
+  mouse.x = ((smoothCursor.x - rect.left) / rect.width) * 2 - 1;
+  mouse.y = -((smoothCursor.y - rect.top) / rect.height) * 2 + 1;
+
+  raycaster.setFromCamera(mouse, camera);
+  const intersects = raycaster.intersectObjects(markers, true);
+  if(intersects.length>0){
+    const m = intersects[0].object.parent || intersects[0].object;
+    if(lastHovered !== m){
+      if(lastHovered) setMarkerHighlight(lastHovered,false);
+      lastHovered = m; setMarkerHighlight(m,true);
+      showCityInfo(m.userData.city);
+    }
+    // position tooltip
+    tooltip.style.display='block'; tooltip.style.left = (smoothCursor.x+16)+'px'; tooltip.style.top = (smoothCursor.y+16)+'px';
+    const city = m.userData.city;
+    tooltip.innerText = `${city.name} · ${localTimeFor(city.tz)}`;
+  } else {
+    if(lastHovered) setMarkerHighlight(lastHovered,false);
+    lastHovered = null; tooltip.style.display='none'; clearCityInfo();
+  }
+}
+
+function setMarkerHighlight(marker, on){
+  marker.traverse(ch=>{if(ch.material){ ch.material.opacity = on ? 1.0 : (ch.material.isMeshBasicMaterial?0.9:1.0); if(ch.material.color) ch.material.color.set(on?0xffffff:0xffd54f); }});
+}
+
+function showCityInfo(city){
+  document.getElementById('info-name').innerText = city.name;
+  document.getElementById('info-country').innerText = city.country;
+  document.getElementById('info-time').innerText = localTimeFor(city.tz);
+  const bkk = cities[0];
+  const d = haversineDistance(bkk.lat,bkk.lon,city.lat,city.lon);
+  document.getElementById('info-distance').innerText = d.toFixed(1) + ' km';
+  document.getElementById('info-coords').innerText = `${city.lat.toFixed(4)}, ${city.lon.toFixed(4)}`;
+}
+function clearCityInfo(){
+  document.getElementById('info-name').innerText = '-';
+  document.getElementById('info-country').innerText = '-';
+  document.getElementById('info-time').innerText = '-';
+  document.getElementById('info-distance').innerText = '-';
+  document.getElementById('info-coords').innerText = '-';
+}
+
+// animation loop
+function animate(){
+  requestAnimationFrame(animate);
+  // rotate cloud slightly
+  if(cloudMesh) cloudMesh.rotation.y += 0.0005;
+  if(earth) earth.rotation.y += 0.0001;
+
+  controls.update();
+  updateHover();
+  renderer.render(scene, camera);
+}
+
+// Setup webcam element display size & mirrored
+(async function setupWebcamDisplay(){
+  try{
+    const stream = await navigator.mediaDevices.getUserMedia({video:{width:640,height:480}, audio:false});
+    videoElement.srcObject = stream;
+    await videoElement.play();
+  }catch(e){ console.warn('Webcam not available',e); }
+})();
+
+// gracefully handle window resize events
+window.addEventListener('resize', ()=>{ onResize(); });
+
+</script>
+
+</body>
+</html>
